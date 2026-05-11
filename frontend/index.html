@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mangalore AI Navigator | Smart Route Planner</title>
+  <meta name="description"
+    content="AI-powered navigation system for Mangalore using real-world road network data. Features A*, Dijkstra, and BFS pathfinding with live traffic simulation.">
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap"
+    rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+  <link rel="stylesheet" href="index.css">
+</head>
+
+<body>
+
+  <!-- Loading Overlay -->
+  <div id="loadingOverlay" class="loading-overlay">
+    <div class="loader-content">
+      <div class="loader-rings">
+        <div class="ring"></div>
+        <div class="ring"></div>
+        <div class="ring"></div>
+      </div>
+      <div class="loader-icon"><i class="fas fa-map-marked-alt"></i></div>
+      <h2 class="loader-title">Mangalore AI Navigator</h2>
+      <p class="loader-sub" id="loaderStatus">Connecting to map server...</p>
+      <div class="loader-bar">
+        <div class="loader-fill" id="loaderFill"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <div class="app-container">
+
+    <!-- ── Sidebar Panel ── -->
+    <aside class="sidebar" id="sidebar">
+
+      <!-- Brand Header -->
+      <div class="brand">
+        <div class="brand-icon">
+          <i class="fas fa-route"></i>
+        </div>
+        <div class="brand-text">
+          <h1>Mangalore AI</h1>
+          <span class="brand-sub">Navigator</span>
+        </div>
+      </div>
+
+      <!-- Mode Pill -->
+      <div class="mode-switch">
+        <button class="mode-btn active" id="modeRoute" onclick="setMode('route')">
+          <i class="fas fa-directions"></i> Route
+        </button>
+        <button class="mode-btn" id="modeBlock" onclick="setMode('block')">
+          <i class="fas fa-ban"></i> Block Road
+        </button>
+      </div>
+
+
+      <!-- Route Mode Panel -->
+      <div id="routePanel" class="panel-section">
+        <!-- Origin -->
+        <div class="field-group">
+          <label class="field-label"><i class="fas fa-circle-dot" style="color:#10b981"></i> Origin</label>
+          <div class="autocomplete-wrap">
+            <input type="text" id="sourceNode" class="field-input" placeholder="e.g., Mangalore Airport"
+              autocomplete="off">
+            <div class="autocomplete-list" id="sourceList"></div>
+          </div>
+        </div>
+
+        <!-- Swap button -->
+        <div class="swap-row">
+          <div class="swap-line"></div>
+          <button class="swap-btn" id="swapBtn" title="Swap origin and destination">
+            <i class="fas fa-arrow-up-arrow-down"></i>
+          </button>
+          <div class="swap-line"></div>
+        </div>
+
+        <!-- Destination -->
+        <div class="field-group">
+          <label class="field-label"><i class="fas fa-location-dot" style="color:#ef4444"></i> Destination</label>
+          <div class="autocomplete-wrap">
+            <input type="text" id="destNode" class="field-input" placeholder="e.g., Kadri Park" autocomplete="off">
+            <div class="autocomplete-list" id="destList"></div>
+          </div>
+        </div>
+
+        <!-- Algorithm -->
+        <div class="field-group">
+          <label class="field-label"><i class="fas fa-microchip"></i> Algorithm</label>
+          <div class="algo-grid">
+            <label class="algo-card active" id="algoAuto">
+              <input type="radio" name="algorithm" value="auto" checked hidden>
+              <div class="algo-icon"><i class="fas fa-wand-magic-sparkles"></i></div>
+              <div class="algo-name">Auto</div>
+              <div class="algo-desc">AI Select</div>
+            </label>
+            <label class="algo-card" id="algoAstar">
+              <input type="radio" name="algorithm" value="astar" hidden>
+              <div class="algo-icon"><i class="fas fa-star"></i></div>
+              <div class="algo-name">A*</div>
+              <div class="algo-desc">Fastest</div>
+            </label>
+            <label class="algo-card" id="algoDijkstra">
+              <input type="radio" name="algorithm" value="dijkstra" hidden>
+              <div class="algo-icon"><i class="fas fa-diagram-project"></i></div>
+              <div class="algo-name">Dijkstra</div>
+              <div class="algo-desc">Shortest</div>
+            </label>
+            <label class="algo-card" id="algoBfs">
+              <input type="radio" name="algorithm" value="bfs" hidden>
+              <div class="algo-icon"><i class="fas fa-sitemap"></i></div>
+              <div class="algo-name">BFS</div>
+              <div class="algo-desc">Unweighted</div>
+            </label>
+          </div>
+        </div>
+
+        <!-- Preferences -->
+        <div class="field-group">
+          <label class="field-label"><i class="fas fa-sliders"></i> Preferences</label>
+          <div class="pref-list">
+            <label class="pref-item">
+              <input type="checkbox" id="prefAvoidToll">
+              <div class="pref-track">
+                <div class="pref-thumb"></div>
+              </div>
+              <span><i class="fas fa-ticket"></i> Avoid Tolls</span>
+            </label>
+            <label class="pref-item">
+              <input type="checkbox" id="prefAvoidHighway">
+              <div class="pref-track">
+                <div class="pref-thumb"></div>
+              </div>
+              <span><i class="fas fa-road"></i> Avoid Highways</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Find Route Button -->
+        <button class="cta-btn" id="btnFindRoute">
+          <i class="fas fa-magnifying-glass-location"></i>
+          <span>Find Best Route</span>
+        </button>
+      </div>
+
+      <!-- Block Mode Panel -->
+      <div id="blockPanel" class="panel-section hidden">
+        <div class="block-info">
+          <div class="block-info-icon"><i class="fas fa-hand-pointer"></i></div>
+          <p>Click on any road segment on the map to block it and simulate a road closure or accident.</p>
+        </div>
+        <div class="blocked-count">
+          <span class="bc-label">Blocked Roads</span>
+          <span class="bc-value" id="blockedCount">0</span>
+        </div>
+      </div>
+
+      <!-- Simulation Controls -->
+      <div class="sim-controls">
+        <label class="field-label"><i class="fas fa-traffic-light"></i> Simulation</label>
+        <div class="sim-btns">
+          <button class="sim-btn traffic-btn" id="btnSimulateTraffic">
+            <i class="fas fa-cars"></i> Inject Traffic
+          </button>
+          <button class="sim-btn reset-btn" id="btnReset">
+            <i class="fas fa-rotate-left"></i> Reset All
+          </button>
+        </div>
+      </div>
+
+      <!-- Route Stats -->
+      <div class="stats-section" id="statsSection">
+        <label class="field-label"><i class="fas fa-chart-bar"></i> Route Info</label>
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-icon" style="color:#60a5fa"><i class="fas fa-ruler-horizontal"></i></div>
+            <div class="stat-body">
+              <div class="stat-val" id="statDistance">-- km</div>
+              <div class="stat-key">Distance</div>
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon" style="color:#a78bfa"><i class="fas fa-clock"></i></div>
+            <div class="stat-body">
+              <div class="stat-val" id="statTime">-- min</div>
+              <div class="stat-key">Est. Time</div>
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon" style="color:#34d399"><i class="fas fa-share-nodes"></i></div>
+            <div class="stat-body">
+              <div class="stat-val" id="statHops">--</div>
+              <div class="stat-key">Segments</div>
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon" style="color:#f59e0b"><i class="fas fa-circle-check"></i></div>
+            <div class="stat-body">
+              <div class="stat-val status-ready" id="statStatus">Ready</div>
+              <div class="stat-key">Status</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Route Log (Trace) -->
+      <div class="log-section hidden" id="logSection">
+        <label class="field-label"><i class="fas fa-list-check"></i> Route Trace</label>
+        <div class="log-container" id="routeLog">
+          <div class="log-placeholder">Compute a route to see trace...</div>
+        </div>
+      </div>
+
+      <!-- Legend -->
+      <div class="legend">
+        <label class="field-label"><i class="fas fa-layer-group"></i> Legend</label>
+        <div class="legend-items">
+          <div class="legend-item">
+            <div class="legend-dot" style="background:#10b981"></div><span>Start Point</span>
+          </div>
+          <div class="legend-item">
+            <div class="legend-dot" style="background:#ef4444"></div><span>End Point</span>
+          </div>
+          <div class="legend-item">
+            <div class="legend-line" style="background:#3b82f6"></div><span>Route Path</span>
+          </div>
+          <div class="legend-item">
+            <div class="legend-line" style="background:#1e293b"></div><span>Clear Road</span>
+          </div>
+          <div class="legend-item">
+            <div class="legend-line" style="background:#fbbf24"></div><span>Moderate Traffic</span>
+          </div>
+          <div class="legend-item">
+            <div class="legend-line" style="background:#ef4444"></div><span>Blocked / Heavy</span>
+          </div>
+        </div>
+      </div>
+
+    </aside>
+
+    <!-- Toggle Button (Outside sidebar) -->
+    <button class="sidebar-toggle" id="sidebarToggle" title="Toggle sidebar">
+      <i class="fas fa-chevron-left"></i>
+    </button>
+
+    <!-- ── Map Canvas Area ── -->
+    <main class="map-area">
+      <!-- City Badge -->
+      <div class="city-badge" id="cityBadge">
+        <div class="city-icon"><i class="fas fa-map-location-dot"></i></div>
+        <div class="city-info">
+          <span class="city-name" id="cityName">Mangalore</span>
+          <span class="city-region" id="cityRegion">Karnataka, India</span>
+        </div>
+      </div>
+
+      <!-- Floating map controls -->
+      <div class="map-controls">
+        <button class="map-ctrl-btn" id="btnZoomIn" title="Zoom In"><i class="fas fa-plus"></i></button>
+        <button class="map-ctrl-btn" id="btnZoomOut" title="Zoom Out"><i class="fas fa-minus"></i></button>
+        <button class="map-ctrl-btn" id="btnFitMap" title="Fit to screen"><i class="fas fa-expand"></i></button>
+      </div>
+
+      <!-- Interaction hint badge -->
+      <div class="hint-badge" id="hintBadge">
+        <i class="fas fa-hand-pointer"></i>
+        <span id="hintText">Click edge to block road</span>
+      </div>
+
+      <!-- Canvas -->
+      <canvas id="mapCanvas"></canvas>
+
+      <!-- Mini compass -->
+      <div class="compass"><i class="fas fa-compass"></i><span>N</span></div>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+
+</html>
