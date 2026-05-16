@@ -32,3 +32,6 @@ backend/*.pkl
 # OS
 .DS_Store
 Thumbs.db
+
+# Project Specific Caches
+backend/cache/

@@ -2,408 +2,498 @@
 const API_BASE = '/api';
 
 class MapRenderer {
-  constructor(canvasId) {
+  constructor(mapDivId, canvasId) {
+    // ── Leaflet Map ──
+    this.map = L.map(mapDivId, {
+      center: [14.5, 75.9], // Center of Karnataka
+      zoom: 7,
+      zoomControl: false,
+      attributionControl: true,
+      zoomSnap: 1,      // Prevent half-zoom tile loading overhead
+      maxZoom: 18,      // Limit depth to reduce tile fetching
+      wheelPxPerZoomLevel: 120 // Smoother scroll
+    });
+
+    // CartoDB Voyager – professional, desaturated light map
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+      subdomains: 'abcd',
+      maxZoom: 20,
+      attribution: '© <a href="https://cartocdn.com/">CARTO</a> © <a href="https://openstreetmap.org/copyright">OSM</a>',
+      updateWhenIdle: true,
+      updateWhenZooming: false,
+      keepBuffer: 2
+    }).addTo(this.map);
+
+    // Layer group for landmark markers
+    this._landmarkLayer = L.layerGroup().addTo(this.map);
+
+    // ── Tactical Canvas Overlay ──
     this.canvas = document.getElementById(canvasId);
     this.ctx = this.canvas.getContext('2d');
+    this._syncCanvasSize();
+
+    // ── State ──
     this.graph = { nodes: {}, edges: [] };
-    this.path = null;
-
-    // Viewport mapping
-    this.minX = 0; this.maxX = 1;
-    this.minY = 0; this.maxY = 1;
-    this.zoom = 1;
-    this.panX = 0;
-    this.panY = 0;
-
-    this.padding = 40;
-    this.mode = 'route'; // 'route' or 'block'
-
-    this.resize();
-    window.addEventListener('resize', () => this.resize());
-
-    // Interaction
-    this.canvas.addEventListener('click', (e) => this.handleClick(e));
-
-    // Hover effect for edges
+    this.paths = []; // Array of { nodes: [], color: str, isBest: bool, label: str }
+    this.mode = 'route';
     this.hoveredEdge = null;
-    this.canvas.addEventListener('mousemove', (e) => this.handleMouseMove(e));
+
+    // ── Optimized Events ──
+    // Keep canvas perfectly synced with map movement
+    this.map.on('move', () => {
+      this._syncCanvasSize();
+      this.render();
+    });
+
+    this.map.on('moveend zoomend', () => {
+      this._syncCanvasSize();
+      this.render();
+    });
+    window.addEventListener('resize', () => {
+      this.map.invalidateSize();
+      this._syncCanvasSize();
+      this.render();
+    });
+
+    // Intercept click/mousemove on the map
+    this.map.on('click', (e) => this._onMapClick(e));
+    this.map.on('mousemove', (e) => this._onMapMouseMove(e));
+
+    // Click-to-pick state
+    this._pickPopup = null;
+
+    // Start animation loop
+    this._animLoop();
+  }
+
+  // Keep the canvas pixel-perfect against the map container
+  _syncCanvasSize() {
+    const container = this.map.getContainer();
+    const w = container.offsetWidth;
+    const h = container.offsetHeight;
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width  = w;
+      this.canvas.height = h;
+    }
+  }
+
+  // Convert a graph node {x:lon, y:lat} → canvas pixel coords
+  _project(node) {
+    const pt = this.map.latLngToContainerPoint(L.latLng(node.y, node.x));
+    return { cx: pt.x, cy: pt.y };
   }
 
   setMode(mode) {
     this.mode = mode;
     const hint = document.getElementById('hintText');
     if (mode === 'block') {
-      hint.textContent = 'Click road to block it';
+      hint.textContent = 'Click a road segment to block it';
+      this.map.getContainer().style.cursor = 'crosshair';
     } else {
-      hint.textContent = 'Select points in sidebar';
+      hint.textContent = 'Click map to pick origin / destination';
+      this.map.getContainer().style.cursor = '';
     }
   }
 
-  setGraph(graphData) {
+  setGraph(graphData, refit = true) {
     this.graph = graphData;
-    this.calculateBounds();
+    if (refit) this._fitBoundsToGraph();
     this.render();
-
-    // Update blocked count
-    const blockedCount = this.graph.edges.filter(e => e.blocked).length;
     const bcEl = document.getElementById('blockedCount');
-    if (bcEl) bcEl.textContent = blockedCount;
+    if (bcEl) bcEl.textContent = this.graph.edges.filter(e => e.blocked).length;
   }
 
-  calculateBounds() {
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    const nodeIds = Object.keys(this.graph.nodes);
-    if (nodeIds.length === 0) return;
+  _fitBoundsToGraph() {
+    const nodes = Object.values(this.graph.nodes);
+    if (!nodes.length) return;
+    const lats = nodes.map(n => n.y);
+    const lons = nodes.map(n => n.x);
+    this.map.fitBounds([
+      [Math.min(...lats), Math.min(...lons)],
+      [Math.max(...lats), Math.max(...lons)]
+    ], { padding: [40, 40] });
+  }
 
-    for (const nodeId of nodeIds) {
-      const n = this.graph.nodes[nodeId];
-      if (n.x < minX) minX = n.x;
-      if (n.x > maxX) maxX = n.x;
-      if (n.y < minY) minY = n.y;
-      if (n.y > maxY) maxY = n.y;
+  setPath(pathData) {
+    this.paths = [];
+    if (!pathData) {
+      this.render();
+      return;
     }
-    this.minX = minX; this.maxX = maxX;
-    this.minY = minY; this.maxY = maxY;
-    this.fitToScreen();
-  }
-
-  fitToScreen() {
-    const usableWidth = this.canvas.width - this.padding * 2;
-    const usableHeight = this.canvas.height - this.padding * 2;
-
-    const scaleX = usableWidth / (this.maxX - this.minX || 1);
-    const scaleY = usableHeight / (this.maxY - this.minY || 1);
-    this.zoom = Math.min(scaleX, scaleY);
-
-    this.panX = (usableWidth - (this.maxX - this.minX) * this.zoom) / 2 + this.padding;
-    this.panY = (usableHeight - (this.maxY - this.minY) * this.zoom) / 2 + this.padding;
+    
+    if (Array.isArray(pathData)) {
+      this.paths.push({ nodes: pathData, color: '#2563EB', isBest: true, label: '' });
+    } else if (pathData.dijkstra || pathData.astar || pathData.bfs) {
+      const best = pathData.best_algorithm;
+      if (pathData.dijkstra && pathData.dijkstra.path.length) {
+        this.paths.push({ 
+          nodes: pathData.dijkstra.path, 
+          color: best === 'dijkstra' ? '#10b981' : '#f59e0b', 
+          isBest: best === 'dijkstra',
+          label: 'Dijkstra'
+        });
+      }
+      if (pathData.astar && pathData.astar.path.length) {
+        this.paths.push({ 
+          nodes: pathData.astar.path, 
+          color: best === 'astar' ? '#10b981' : '#f59e0b', 
+          isBest: best === 'astar',
+          label: 'A*'
+        });
+      }
+      if (pathData.bfs && pathData.bfs.path.length) {
+        this.paths.push({ 
+          nodes: pathData.bfs.path, 
+          color: best === 'bfs' ? '#10b981' : '#8b5cf6', // Distinct purple color for BFS
+          isBest: best === 'bfs',
+          label: 'BFS'
+        });
+      }
+    } else if (pathData.path && pathData.path.length) {
+      // Manual single-algorithm selection
+      this.paths.push({ 
+        nodes: pathData.path, 
+        color: '#2563EB', // Standard blue for manual selection
+        isBest: true, 
+        label: pathData.algorithm_used 
+      });
+    }
+    
+    if (this.paths.length > 0) this._fitBoundsToPath();
     this.render();
   }
 
-  mapNodeToCanvas(n) {
-    return {
-      cx: (n.x - this.minX) * this.zoom + this.panX,
-      cy: this.canvas.height - ((n.y - this.minY) * this.zoom + this.panY)
-    };
+  _fitBoundsToPath() {
+    const allPts = [];
+    this.paths.forEach(p => {
+      p.nodes.forEach(id => {
+        const n = this.graph.nodes[id];
+        if (n) allPts.push([n.y, n.x]);
+      });
+    });
+    if (allPts.length) this.map.fitBounds(allPts, { padding: [80, 80], maxZoom: 16 });
   }
 
-  canvasToCoords(cx, cy) {
-    return {
-      x: (cx - this.panX) / this.zoom + this.minX,
-      y: (this.canvas.height - cy - this.panY) / this.zoom + this.minY
-    };
-  }
-
-  setPath(path) {
-    this.path = path;
-    this.render();
-  }
-
-  resize() {
-    const rect = this.canvas.parentElement.getBoundingClientRect();
-    this.canvas.width = rect.width;
-    this.canvas.height = rect.height;
-    this.fitToScreen();
-  }
-
-  getTrafficColor(edge) {
-    if (edge.blocked) return '#ef4444'; // Red for blocked
-    return 'rgba(148, 163, 184, 0.15)'; // Subtle slate for all other roads
-  }
-
-  handleMouseMove(e) {
+  // ── Block-mode event handlers ──
+  _onMapMouseMove(e) {
     if (this.mode !== 'block') return;
-
-    const rect = this.canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-
-    const edge = this.findClosestEdge(x, y, 15);
+    const pt = this.map.mouseEventToContainerPoint(e.originalEvent);
+    const edge = this._closestEdge(pt.x, pt.y, 15);
     if (edge !== this.hoveredEdge) {
       this.hoveredEdge = edge;
-      this.canvas.style.cursor = edge ? 'pointer' : 'crosshair';
+      this.map.getContainer().style.cursor = edge ? 'pointer' : 'crosshair';
       this.render();
     }
   }
 
-  async handleClick(e) {
-    if (this.mode !== 'block') return;
-
-    const rect = this.canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-    const clickY = e.clientY - rect.top;
-
-    const closestEdge = this.findClosestEdge(clickX, clickY, 15);
-
-    if (closestEdge) {
+  async _onMapClick(e) {
+    if (this.mode === 'block') {
+      // Block mode: find and block nearest edge
+      const pt = this.map.mouseEventToContainerPoint(e.originalEvent);
+      const edge = this._closestEdge(pt.x, pt.y, 15);
+      if (!edge) return;
       try {
         const res = await fetch(`${API_BASE}/block_edge`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source: closestEdge.source, target: closestEdge.target })
+          body: JSON.stringify({ source: edge.source, target: edge.target })
         });
-        const graphData = await res.json();
-        this.setGraph(graphData);
-        showToast(`Road blocked: ${closestEdge.source} → ${closestEdge.target}`);
-
-        // Auto-recalc if path exists
-        if (this.path) document.getElementById('btnFindRoute').click();
-      } catch (err) {
-        console.error("Failed to block edge", err);
-      }
-    }
-  }
-
-  findClosestEdge(clickX, clickY, tolerance = 10) {
-    let closestEdge = null;
-    let minDist = Infinity;
-
-    for (const edge of this.graph.edges) {
-      const sNode = this.graph.nodes[edge.source];
-      const tNode = this.graph.nodes[edge.target];
-      if (!sNode || !tNode) continue;
-
-      const s = this.mapNodeToCanvas(sNode);
-      const t = this.mapNodeToCanvas(tNode);
-
-      const l2 = Math.pow(s.cx - t.cx, 2) + Math.pow(s.cy - t.cy, 2);
-      let t_val = 0;
-      if (l2 !== 0) {
-        t_val = Math.max(0, Math.min(1, ((clickX - s.cx) * (t.cx - s.cx) + (clickY - s.cy) * (t.cy - s.cy)) / l2));
-      }
-      const projX = s.cx + t_val * (t.cx - s.cx);
-      const projY = s.cy + t_val * (t.cy - s.cy);
-
-      const dist = Math.sqrt(Math.pow(clickX - projX, 2) + Math.pow(clickY - projY, 2));
-
-      if (dist < minDist) {
-        minDist = dist;
-        closestEdge = edge;
-      }
+        this.setGraph(await res.json(), false);
+        showToast(`Road blocked: ${edge.source} ➜ ${edge.target}`);
+        if (this.paths && this.paths.length > 0) document.getElementById('btnFindRoute').click();
+      } catch (err) { console.error('block_edge failed', err); }
+      return;
     }
 
-    return minDist < tolerance ? closestEdge : null;
-  }
-
-  render() {
-    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-
-    // Draw all edges
-    this.ctx.lineCap = 'round';
-    for (const edge of this.graph.edges) {
-      this.drawEdge(edge, false);
-    }
-
-    // Draw hovered edge
-    if (this.hoveredEdge) {
-      this.drawEdge(this.hoveredEdge, false, true);
-    }
-
-    // Draw path edges on top
-    if (this.path) {
-      for (let i = 0; i < this.path.length - 1; i++) {
-        const u = this.path[i];
-        const v = this.path[i + 1];
-        const edge = this.graph.edges.find(e => (e.source === u && e.target === v) || (e.source === v && e.target === u));
-        if (edge) this.drawEdge(edge, true);
-      }
-
-      // Draw start/end markers
-      this.drawMarker(this.path[0], 'start');
-      this.drawMarker(this.path[this.path.length - 1], 'end');
-    }
-
-    // Draw landmark labels
-    this.drawLandmarks();
-  }
-
-  drawLandmarks() {
-    if (!landmarks || landmarks.length === 0) return;
-
-    this.ctx.font = '700 13px "Outfit", sans-serif';
-    this.ctx.textAlign = 'center';
-    this.ctx.textBaseline = 'middle';
-
-    // Track drawn bounding boxes to avoid collisions
-    const drawnBoxes = [];
-
-    for (const lm of landmarks) {
-      const coords = this.mapNodeToCanvas({ x: lm.lon, y: lm.lat });
-      
-      // Skip if off-screen
-      if (coords.cx < 0 || coords.cx > this.canvas.width || coords.cy < 0 || coords.cy > this.canvas.height) continue;
-
-      // Dynamic filtering based on zoom
-      const index = landmarks.indexOf(lm);
-      if (this.zoom < 300 && index > 12) continue; 
-      if (this.zoom < 150 && index > 6) continue;
-
-      // Measure text
-      const metrics = this.ctx.measureText(lm.name);
-      const textW = metrics.width + 16;
-      const textH = 24;
-      
-      const box = {
-        x1: coords.cx - textW / 2,
-        y1: coords.cy - 30,
-        x2: coords.cx + textW / 2,
-        y2: coords.cy - 6
-      };
-
-      // Collision detection
-      const isOverlapping = drawnBoxes.some(b => {
-        return !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2);
-      });
-
-      if (isOverlapping) continue;
-      drawnBoxes.push(box);
-
-      // Marker dot
-      this.ctx.beginPath();
-      this.ctx.arc(coords.cx, coords.cy, 3, 0, Math.PI * 2);
-      this.ctx.fillStyle = '#60a5fa';
-      this.ctx.fill();
-
-      // Text Background (Capsule)
-      this.ctx.beginPath();
-      this.ctx.roundRect(box.x1, box.y1, textW, textH, 6);
-      this.ctx.fillStyle = 'rgba(15, 23, 42, 0.7)';
-      this.ctx.fill();
-      this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
-      this.ctx.lineWidth = 1;
-      this.ctx.stroke();
-
-      // Text
-      this.ctx.fillStyle = '#fff';
-      this.ctx.fillText(lm.name, coords.cx, coords.cy - 18);
-    }
-  }
-}
-
-  drawEdge(edge, isPathEdge = false, isHovered = false) {
-    const s = this.mapNodeToCanvas(this.graph.nodes[edge.source]);
-    const t = this.mapNodeToCanvas(this.graph.nodes[edge.target]);
-
-    if (isPathEdge) {
-      // Main path
-      this.ctx.beginPath();
-      this.ctx.setLineDash([12, 18]);
-      this.ctx.lineDashOffset = -((Date.now() / 30) % 30);
-      this.ctx.moveTo(s.cx, s.cy);
-      this.ctx.lineTo(t.cx, t.cy);
-      this.ctx.strokeStyle = '#3b82f6';
-      this.ctx.lineWidth = 5;
-      this.ctx.stroke();
-      this.ctx.setLineDash([]); // Reset
+    const { lat, lng } = e.latlng;
+    
+    // Show temporary feedback while geocoding
+    const srcInput = document.getElementById('sourceNode');
+    const destInput = document.getElementById('destNode');
+    const isSettingOrigin = !srcInput.value || (srcInput.value && destInput.value);
+    
+    if (isSettingOrigin) {
+      srcInput.value = 'Locating...';
+      destInput.value = '';
+      this.setPath(null);
     } else {
-      this.ctx.beginPath();
-      this.ctx.moveTo(s.cx, s.cy);
-      this.ctx.lineTo(t.cx, t.cy);
-      
-      const color = this.getTrafficColor(edge);
-      this.ctx.strokeStyle = color;
-      
-      if (edge.isHighway) {
-        this.ctx.lineWidth = 2.5;
-        this.ctx.strokeStyle = 'rgba(148, 163, 184, 0.3)'; // Slightly brighter for highways
-      } else {
-        this.ctx.lineWidth = 1.2;
-      }
-
-      if (isHovered) {
-        this.ctx.strokeStyle = '#fff';
-        this.ctx.lineWidth += 2;
-      }
-      this.ctx.stroke();
+      destInput.value = 'Locating...';
     }
-    this.ctx.shadowBlur = 0;
+
+    // Reverse geocode with Nominatim
+    let placeName = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+    try {
+      const r = await fetch(`https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json&namedetails=1&accept-language=en`);
+      const d = await r.json();
+      let baseName = d.name || d.address?.road || d.display_name?.split(',')[0] || placeName;
+      let knName = d.namedetails?.['name:kn'];
+      placeName = (knName && !baseName.includes(knName)) ? `${knName} / ${baseName}` : baseName;
+    } catch {}
+
+    if (isSettingOrigin) {
+      srcInput.value = placeName;
+      showToast(`🟢 Origin set: ${placeName}`);
+    } else {
+      destInput.value = placeName;
+      showToast(`🔴 Destination set: ${placeName}`);
+      document.getElementById('btnFindRoute').click();
+    }
   }
 
-  drawMarker(nodeId, type) {
+  _closestEdge(cx, cy, tol = 15) {
+    // Optimization: Get current map bounds and project to canvas
+    // to filter edges that are way too far.
+    // But even simpler: just check edges whose projected endpoints
+    // are within a reasonable bounding box around (cx, cy)
+    let best = null, bestDist = Infinity;
+    const boxSize = tol * 2;
+    
+    for (const edge of this.graph.edges) {
+      const sN = this.graph.nodes[edge.source];
+      const tN = this.graph.nodes[edge.target];
+      if (!sN || !tN) continue;
+      
+      const s = this._project(sN);
+      const t = this._project(tN);
+      
+      // Bounding box check for performance
+      const minX = Math.min(s.cx, t.cx) - tol;
+      const maxX = Math.max(s.cx, t.cx) + tol;
+      const minY = Math.min(s.cy, t.cy) - tol;
+      const maxY = Math.max(s.cy, t.cy) + tol;
+      
+      if (cx < minX || cx > maxX || cy < minY || cy > maxY) continue;
+
+      const l2 = (t.cx - s.cx) ** 2 + (t.cy - s.cy) ** 2;
+      const param = l2 === 0 ? 0 : Math.max(0, Math.min(1,
+        ((cx - s.cx) * (t.cx - s.cx) + (cy - s.cy) * (t.cy - s.cy)) / l2));
+      const px = s.cx + param * (t.cx - s.cx);
+      const py = s.cy + param * (t.cy - s.cy);
+      const d = Math.hypot(cx - px, cy - py);
+      if (d < bestDist) { bestDist = d; best = edge; }
+    }
+    return bestDist < tol ? best : null;
+  }
+
+  // ── Rendering ──
+  render() {
+    const ctx = this.ctx;
+    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+
+    // Performance Optimization: Viewport Filtering
+    // Only draw edges that are within the current map view
+    const bounds = this.map.getBounds();
+    const pad = 0.005; // small buffer
+    const minX = bounds.getWest() - pad, maxX = bounds.getEast() + pad;
+    const minY = bounds.getSouth() - pad, maxY = bounds.getNorth() + pad;
+
+    // Draw road edges (optimized to hide base map for cleaner UI)
+    for (const edge of this.graph.edges) {
+      const sN = this.graph.nodes[edge.source];
+      const tN = this.graph.nodes[edge.target];
+      if (!sN || !tN) continue;
+
+      // HIDE BASE MAP: Only draw if the edge is blocked or currently hovered
+      if (!edge.blocked && edge !== this.hoveredEdge) continue;
+
+      // Fast viewport intersection check
+      if (sN.x < minX && tN.x < minX) continue;
+      if (sN.x > maxX && tN.x > maxX) continue;
+      if (sN.y < minY && tN.y < minY) continue;
+      if (sN.y > maxY && tN.y > maxY) continue;
+
+      this._drawEdge(ctx, edge, false, edge === this.hoveredEdge);
+    }
+
+    // Draw route paths on top
+    this.paths.forEach(p => {
+      for (let i = 0; i < p.nodes.length - 1; i++) {
+        const u = p.nodes[i];
+        const v = p.nodes[i + 1];
+        const e = this.graph.edges.find(edge =>
+          (edge.source === u && edge.target === v) ||
+          (edge.source === v && edge.target === u)
+        );
+        if (e) this._drawEdge(ctx, e, true, false, p.color, p.isBest);
+      }
+    });
+
+    // Draw markers for all paths
+    this.paths.forEach(p => {
+      if (p.nodes.length) {
+        this._drawMarker(ctx, p.nodes[0], 'start');
+        this._drawMarker(ctx, p.nodes[p.nodes.length - 1], 'end');
+      }
+    });
+  }
+
+  _drawEdge(ctx, edge, isPath = false, isHovered = false, pathColor = '#2563EB', isBest = false) {
+    const sN = this.graph.nodes[edge.source];
+    const tN = this.graph.nodes[edge.target];
+    if (!sN || !tN) return;
+    const s = this._project(sN);
+    const t = this._project(tN);
+
+    ctx.lineCap = 'round';
+
+    if (isPath) {
+      // Glow layer
+      ctx.beginPath();
+      ctx.moveTo(s.cx, s.cy); ctx.lineTo(t.cx, t.cy);
+      ctx.strokeStyle = pathColor + '22'; // 18% opacity
+      ctx.lineWidth = isBest ? 14 : 10;
+      ctx.setLineDash([]);
+      ctx.stroke();
+
+      // Main line
+      ctx.beginPath();
+      ctx.moveTo(s.cx, s.cy); ctx.lineTo(t.cx, t.cy);
+      ctx.strokeStyle = pathColor;
+      ctx.lineWidth = isBest ? 5 : 3;
+      if (isBest) {
+        ctx.setLineDash([10, 15]);
+        ctx.lineDashOffset = -((performance.now() / 30) % 25);
+      } else {
+        ctx.setLineDash([5, 10]);
+        ctx.lineDashOffset = -((performance.now() / 60) % 15);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(s.cx, s.cy); ctx.lineTo(t.cx, t.cy);
+
+      if (edge.blocked) {
+        ctx.strokeStyle = 'rgba(239,68,68,0.8)';
+        ctx.lineWidth = 3;
+      } else if (isHovered) {
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 3;
+      } else {
+        ctx.strokeStyle = edge.isHighway
+          ? 'rgba(100,116,139,0.35)'
+          : 'rgba(148,163,184,0.20)';
+        ctx.lineWidth = edge.isHighway ? 2 : 1.2;
+      }
+      ctx.setLineDash([]);
+      ctx.stroke();
+    }
+  }
+
+  _drawMarker(ctx, nodeId, type) {
     const node = this.graph.nodes[nodeId];
     if (!node) return;
-    const { cx, cy } = this.mapNodeToCanvas(node);
+    const { cx, cy } = this._project(node);
+    const color = type === 'start' ? '#10b981' : '#ef4444';
 
-    this.ctx.beginPath();
-    this.ctx.arc(cx, cy, 6, 0, Math.PI * 2);
-    this.ctx.fillStyle = type === 'start' ? '#10b981' : '#ef4444';
-    this.ctx.strokeStyle = '#fff';
-    this.ctx.lineWidth = 2;
-    this.ctx.fill();
-    this.ctx.stroke();
+    // Radial glow
+    const g = ctx.createRadialGradient(cx, cy, 4, cx, cy, 18);
+    g.addColorStop(0, color + '55');
+    g.addColorStop(1, color + '00');
+    ctx.beginPath();
+    ctx.arc(cx, cy, 18, 0, Math.PI * 2);
+    ctx.fillStyle = g;
+    ctx.fill();
 
-    // Pulse effect
-    this.ctx.beginPath();
-    this.ctx.arc(cx, cy, 12, 0, Math.PI * 2);
-    this.ctx.strokeStyle = type === 'start' ? 'rgba(16, 185, 129, 0.3)' : 'rgba(239, 68, 68, 0.3)';
-    this.ctx.lineWidth = 2;
-    this.ctx.stroke();
+    // Pulse ring
+    const pulse = 9 + Math.sin(performance.now() / 250) * 3;
+    ctx.beginPath();
+    ctx.arc(cx, cy, pulse, 0, Math.PI * 2);
+    ctx.strokeStyle = color + '66';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([]);
+    ctx.stroke();
+
+    // Main filled circle
+    ctx.beginPath();
+    ctx.arc(cx, cy, 9, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2.5;
+    ctx.fill();
+    ctx.stroke();
+
+    // Center dot
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
+  }
+
+  _animLoop() {
+    // Re-render continuously for path animations (pulses, dashes)
+    // Since base map is hidden, render() is extremely fast.
+    if (this.paths.length > 0 || this.mode === 'block') {
+      this.render();
+    }
+    requestAnimationFrame(() => this._animLoop());
+  }
+
+  // Legacy compat – sidebar collapse calls this
+  resize() {
+    this.map.invalidateSize();
+    this._syncCanvasSize();
+    this.render();
   }
 }
 
+// ── Globals ──
 let landmarks = [];
-const renderer = new MapRenderer('mapCanvas');
+let lastReportData = null;
+const renderer = new MapRenderer('mapCanvas', 'tacticalCanvas');
 
 // ── App Lifecycle ──
-
 async function initApp() {
-  setLoaderStatus('Fetching road network...', 30);
+  setLoaderStatus('Connecting to backend...', 20);
   try {
-    // Parallel fetch for speed
-    const [graphRes, landmarkRes] = await Promise.all([
-      fetch(`${API_BASE}/graph`),
-      fetch(`${API_BASE}/landmarks`)
-    ]);
-
+    const graphRes = await fetch(`${API_BASE}/graph`);
     const graphData = await graphRes.json();
-    setLoaderStatus('Parsing coordinates...', 60);
+    
+    if (graphData.status === 'building') {
+      setLoaderStatus('Downloading Karnataka state map (this may take a minute)...', 50);
+      setTimeout(initApp, 3000); // Poll every 3 seconds
+      return;
+    }
+    
+    const landmarkRes = await fetch(`${API_BASE}/landmarks`);
+    
+    setLoaderStatus('Parsing coordinates...', 70);
     renderer.setGraph(graphData);
 
     setLoaderStatus('Loading landmarks...', 90);
     landmarks = await landmarkRes.json();
-
     populatePOIList();
-    renderer.render(); // Ensure labels show up immediately
-
-    setLoaderStatus('Ready!', 100);
-    setTimeout(() => {
-      document.getElementById('loadingOverlay').classList.add('fade-out');
-    }, 500);
 
     setupAutocomplete('sourceNode', 'sourceList');
     setupAutocomplete('destNode', 'destList');
 
+    setLoaderStatus('Ready!', 100);
+    setTimeout(() => document.getElementById('loadingOverlay').classList.add('fade-out'), 600);
   } catch (err) {
-    console.error("Init failed:", err);
-    setLoaderStatus('Connection Error. Check backend.', 0);
+    console.error('Init failed:', err);
+    setLoaderStatus('Connection error – is the backend running?', 0);
     showToast('Failed to connect to backend server', 'error');
   }
 }
 
-function setLoaderStatus(text, progress) {
+function setLoaderStatus(text, pct) {
   document.getElementById('loaderStatus').textContent = text;
-  document.getElementById('loaderFill').style.width = `${progress}%`;
+  document.getElementById('loaderFill').style.width = `${pct}%`;
 }
 
 function showToast(message, type = 'info') {
-  const container = document.getElementById('toastContainer');
-  const toast = document.createElement('div');
-  toast.className = `toast ${type}`;
-  toast.innerHTML = `
-    <i class="fas ${type === 'error' ? 'fa-exclamation-circle' : 'fa-info-circle'}" 
-       style="color: ${type === 'error' ? '#ef4444' : '#3b82f6'}"></i>
-    <span>${message}</span>
-  `;
-  container.appendChild(toast);
-  setTimeout(() => {
-    toast.style.opacity = '0';
-    setTimeout(() => toast.remove(), 500);
-  }, 3000);
+  const c = document.getElementById('toastContainer');
+  const t = document.createElement('div');
+  t.className = `toast ${type}`;
+  t.innerHTML = `
+    <i class="fas ${type === 'error' ? 'fa-exclamation-circle' : 'fa-check-circle'}"
+       style="color:${type === 'error' ? '#ef4444' : '#2563eb'}"></i>
+    <span>${message}</span>`;
+  c.appendChild(t);
+  setTimeout(() => { t.style.opacity = '0'; setTimeout(() => t.remove(), 400); }, 3000);
 }
 
-// ── Sidebar Interactions ──
-
-// Mode Toggle
+// ── Mode / Sidebar ──
 window.setMode = (mode) => {
   renderer.setMode(mode);
   document.getElementById('modeRoute').classList.toggle('active', mode === 'route');
@@ -412,250 +502,513 @@ window.setMode = (mode) => {
   document.getElementById('blockPanel').classList.toggle('hidden', mode !== 'block');
 };
 
-// Sidebar Collapse
-document.getElementById('sidebarToggle').addEventListener('click', () => {
-  const sidebar = document.getElementById('sidebar');
-  sidebar.classList.toggle('collapsed');
-  const icon = document.querySelector('#sidebarToggle i');
-  icon.className = sidebar.classList.contains('collapsed') ? 'fas fa-chevron-right' : 'fas fa-chevron-left';
-  setTimeout(() => renderer.resize(), 400);
-});
+// Called from Leaflet popup buttons
+window.setPickedLocation = (name, type) => {
+  if (type === 'origin') {
+    document.getElementById('sourceNode').value = name;
+    showToast(`🟢 Origin set: ${name}`);
+  } else {
+    document.getElementById('destNode').value = name;
+    showToast(`🔴 Destination set: ${name}`);
+  }
+  renderer.map.closePopup();
+  renderer._pickPopup = null;
+};
 
-// Algo Card Selection
-document.querySelectorAll('.algo-card').forEach(card => {
+// Algo card selection
+document.querySelectorAll('.algo-option').forEach(card => {
   card.addEventListener('click', () => {
-    document.querySelectorAll('.algo-card').forEach(c => c.classList.remove('active'));
+    document.querySelectorAll('.algo-option').forEach(c => c.classList.remove('active'));
     card.classList.add('active');
     card.querySelector('input').checked = true;
   });
 });
 
-// Swap Locations
+// Swap
 document.getElementById('swapBtn').addEventListener('click', () => {
   const s = document.getElementById('sourceNode');
   const d = document.getElementById('destNode');
   [s.value, d.value] = [d.value, s.value];
 });
 
-// Autocomplete
+// ── Autocomplete ──
 function setupAutocomplete(inputId, listId) {
   const input = document.getElementById(inputId);
-  const list = document.getElementById(listId);
-
+  const list  = document.getElementById(listId);
   input.addEventListener('input', () => {
-    const val = input.value.toLowerCase();
+    const q = input.value.toLowerCase();
     list.innerHTML = '';
-    if (!val) {
-      list.style.display = 'none';
-      return;
-    }
-
-    const matches = landmarks.filter(l => l.name.toLowerCase().includes(val)).slice(0, 5);
-    if (matches.length > 0) {
-      matches.forEach(m => {
-        const item = document.createElement('div');
-        item.className = 'autocomplete-item';
-        item.textContent = m.name;
-        item.onclick = () => {
-          input.value = m.name;
-          list.style.display = 'none';
-        };
-        list.appendChild(item);
-      });
-      list.style.display = 'block';
-    } else {
-      list.style.display = 'none';
-    }
+    if (!q) { list.style.display = 'none'; return; }
+    const hits = landmarks.filter(l => l.name.toLowerCase().includes(q)).slice(0, 6);
+    if (!hits.length) { list.style.display = 'none'; return; }
+    hits.forEach(m => {
+      const item = document.createElement('div');
+      item.className = 'autocomplete-item';
+      item.textContent = m.name;
+      item.onclick = () => { input.value = m.name; list.style.display = 'none'; };
+      list.appendChild(item);
+    });
+    list.style.display = 'block';
   });
-
-  document.addEventListener('click', (e) => {
-    if (e.target !== input) list.style.display = 'none';
-  });
+  document.addEventListener('click', (e) => { if (e.target !== input) list.style.display = 'none'; });
 }
 
-// ── POI Sidebar Logic ──
-
+// ── POI List ──
 function populatePOIList() {
   const container = document.getElementById('poiList');
   if (!container) return;
   container.innerHTML = '';
 
-  // Sort by name for the sidebar
-  const sorted = [...landmarks].sort((a, b) => a.name.localeCompare(b.name));
+  // Clear existing map markers
+  renderer._landmarkLayer.clearLayers();
 
-  sorted.forEach(lm => {
+  [...landmarks].sort((a, b) => a.name.localeCompare(b.name)).forEach(lm => {
+    // Sidebar list item
     const item = document.createElement('div');
     item.className = 'poi-item';
-    item.innerHTML = `
-      <div class="poi-item-icon"><i class="fas fa-location-dot"></i></div>
-      <div class="poi-item-name">${lm.name}</div>
-    `;
-    item.onclick = () => flyToLandmark(lm);
+    item.innerHTML = `<div class="poi-item-icon"><i class="fas fa-location-dot"></i></div>
+                      <div class="poi-item-name">${lm.name}</div>`;
+    item.onclick = () => {
+      renderer.map.flyTo([lm.lat, lm.lon], 14, { duration: 1.2 });
+      showToast(`Navigated to ${lm.name}`);
+      const src = document.getElementById('sourceNode');
+      const dst = document.getElementById('destNode');
+      if (!src.value) src.value = lm.name;
+      else if (!dst.value) dst.value = lm.name;
+    };
     container.appendChild(item);
+
+    // Map dot marker
+    const marker = L.circleMarker([lm.lat, lm.lon], {
+      radius: 5,
+      fillColor: '#2563EB',
+      color: '#fff',
+      weight: 1.5,
+      opacity: 1,
+      fillOpacity: 0.85
+    });
+    marker.bindTooltip(lm.name, { direction: 'top', offset: [0, -6], className: 'lm-tooltip' });
+    marker.on('click', () => {
+      window.setPickedLocation(lm.name, document.getElementById('sourceNode').value ? 'dest' : 'origin');
+      renderer.map.flyTo([lm.lat, lm.lon], 13, { duration: 0.8 });
+    });
+    renderer._landmarkLayer.addLayer(marker);
   });
 }
 
-function flyToLandmark(lm) {
-  // Center on landmark and zoom in
-  const rect = renderer.canvas.getBoundingClientRect();
-  const centerX = rect.width / 2;
-  const centerY = rect.height / 2;
-
-  // Set zoom level
-  renderer.zoom = 1200;
-
-  // Calculate pan to center the point
-  // We want: (lm.lon - minX) * zoom + panX = centerX
-  // panX = centerX - (lm.lon - minX) * zoom
-  renderer.panX = centerX - (lm.lon - renderer.minX) * renderer.zoom;
-  renderer.panY = centerY - (lm.lat - renderer.minY) * renderer.zoom;
-
-  renderer.render();
-  showToast(`Navigated to ${lm.name}`);
-
-  // Update origin/dest if needed
-  const sourceIn = document.getElementById('sourceNode');
-  const destIn = document.getElementById('destNode');
-  if (!sourceIn.value) sourceIn.value = lm.name;
-  else if (!destIn.value) destIn.value = lm.name;
-}
-
-// ── Map Actions ──
-
-// Find Route
+// ── Route Finding ──
 document.getElementById('btnFindRoute').addEventListener('click', async () => {
-  const start = document.getElementById('sourceNode').value;
-  const end = document.getElementById('destNode').value;
-
-  if (!start || !end) {
-    showToast('Please specify both origin and destination', 'error');
-    return;
-  }
+  const start = document.getElementById('sourceNode').value.trim();
+  const end   = document.getElementById('destNode').value.trim();
+  if (!start || !end) { showToast('Please specify both origin and destination', 'error'); return; }
 
   const algo = document.querySelector('input[name="algorithm"]:checked').value;
   const prefs = {
-    avoidToll: document.getElementById('prefAvoidToll').checked,
+    avoidToll:    document.getElementById('prefAvoidToll').checked,
     avoidHighway: document.getElementById('prefAvoidHighway').checked
   };
 
-  updateStats('--', '--', '--', 'Computing...', 'status-computing');
-
+  updateStats('--', '--', '--', 'Computing…', 'status-computing');
   try {
     const res = await fetch(`${API_BASE}/path`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        source: start,
-        destination: end,
-        algorithm: algo,
-        preferences: prefs
-      })
+      body: JSON.stringify({ source: start, destination: end, algorithm: algo, preferences: prefs })
     });
-
-    if (!res.ok) throw new Error("Path not found");
-
+    if (!res.ok) throw new Error('Path not found');
     const data = await res.json();
-    renderer.setPath(data.path);
-    updateStats(`${data.distance} km`, `${data.time} min`, data.path.length - 1, 'Success', 'status-ready');
-    updateRouteLog(data.trace, data.algorithm_used);
+    renderer.setPath(data);
     
-    const algoDisplay = data.algorithm_used.toUpperCase();
-    showToast(`Optimal route found via ${algoDisplay}${algo === 'auto' ? ' (Auto-selected)' : ''}`);
+    const algoDisplay = algo === 'auto' ? `Auto: ${data.best_algorithm.toUpperCase()}` : data.algorithm_used.toUpperCase();
+    
+    // Store for PDF Report
+    lastReportData = {
+      source: start,
+      destination: end,
+      algoDisplay: algoDisplay,
+      distance: algo === 'auto' ? data[data.best_algorithm].distance : data.distance,
+      time: algo === 'auto' ? data[data.best_algorithm].time : data.time,
+      reportText: data.report
+    };
 
+    if (algo === 'auto') {
+      const best = data[data.best_algorithm];
+      updateStats(`${best.distance} km`, `${best.time} min`, best.path.length - 1, 'Auto Selected', 'status-ready');
+      updateRouteLog(best.path, data.best_algorithm);
+      showReport(data.report, data.best_algorithm);
+      updateProfileWidget(best);
+    } else {
+      updateStats(`${data.distance} km`, `${data.time} min`, data.path.length - 1, 'Success', 'status-ready');
+      updateRouteLog(data.trace, data.algorithm_used);
+      showReport(data.report, data.algorithm_used);
+      updateProfileWidget(data);
+    }
+    
+    showToast(`Route via ${algoDisplay}`);
   } catch (err) {
-    console.error(err);
     renderer.setPath(null);
-    updateStats('--', '--', '--', 'No Route Found', 'status-error');
+    updateStats('--', '--', '--', 'No Route', 'status-error');
     updateRouteLog([], '');
+    hideReport();
     showToast('Could not find a path between these locations', 'error');
   }
 });
 
-function updateRouteLog(trace, algo) {
-  const container = document.getElementById('routeLog');
-  const section = document.getElementById('logSection');
-  if (!container || !section) return;
+// Dual Language Support for PDF
+const knTranslations = {
+  "Mangaluru": "ಮಂಗಳೂರು", "Mangalore": "ಮಂಗಳೂರು",
+  "Bengaluru": "ಬೆಂಗಳೂರು", "Bangalore": "ಬೆಂಗಳೂರು",
+  "Udupi": "ಉಡುಪಿ", "Mysuru": "ಮೈಸೂರು", "Mysore": "ಮೈಸೂರು",
+  "Hubballi": "ಹುಬ್ಬಳ್ಳಿ", "Hubli": "ಹುಬ್ಬಳ್ಳಿ", "Dharwad": "ಧಾರವಾಡ",
+  "Belagavi": "ಬೆಳಗಾವಿ", "Belgaum": "ಬೆಳಗಾವಿ", "Shivamogga": "ಶಿವಮೊಗ್ಗ",
+  "Shimoga": "ಶಿವಮೊಗ್ಗ", "Tumakuru": "ತುಮಕೂರು", "Tumkur": "ತುಮಕೂರು",
+  "Ballari": "ಬಳ್ಳಾರಿ", "Bellary": "ಬಳ್ಳಾರಿ", "Kalaburagi": "ಕಲಬುರಗಿ",
+  "Gulbarga": "ಕಲಬುರಗಿ", "Davanagere": "ದಾವಣಗೆರೆ", "Davangere": "ದಾವಣಗೆರೆ",
+  "Vijayapura": "ವಿಜಯಪುರ", "Bijapur": "ವಿಜಯಪುರ", "Hassan": "ಹಾಸನ",
+  "Chikkamagaluru": "ಚಿಕ್ಕಮಗಳೂರು", "Bidar": "ಬೀದರ್", "Raichur": "ರಾಯಚೂರು",
+  "Koppal": "ಕೊಪ್ಪಳ", "Gadag": "ಗದಗ", "Haveri": "ಹಾವೇರಿ",
+  "Chitradurga": "ಚಿತ್ರದುರ್ಗ", "Karwar": "ಕಾರವಾರ", "Madikeri": "ಮಡಿಕೇರಿ",
+  "Kolar": "ಕೋಲಾರ", "Mandya": "ಮಂಡ್ಯ", "Chamarajanagar": "ಚಾಮರಾಜನಗರ",
+  "Yadgir": "ಯಾದಗಿರಿ", "Bagalkot": "ಬಾಗಲಕೋಟೆ", "Ramanagara": "ರಾಮನಗರ",
+  "Chikkaballapur": "ಚಿಕ್ಕಬಳ್ಳಾಪುರ", "Gokarna": "ಗೋಕರ್ಣ", "Surathkal": "ಸುರತ್ಕಲ್",
+  "Manipal": "ಮಣಿಪಾಲ", "Kundapura": "ಕುಂದಾಪುರ", "Karkala": "ಕಾರ್ಕಳ", "Ullal": "ಉಳ್ಳಾಲ"
+};
 
-  if (!trace || trace.length === 0) {
-    section.classList.add('hidden');
-    container.innerHTML = '<div class="log-placeholder">Compute a route to see trace...</div>';
+function formatDualLanguage(name) {
+  if (!name || name.includes('/')) return name;
+  for (const [eng, kan] of Object.entries(knTranslations)) {
+    const hasEng = name.toLowerCase().includes(eng.toLowerCase());
+    const hasKan = name.includes(kan);
+    if (hasEng && !hasKan) {
+      return `${kan} / ${name}`;
+    } else if (hasKan && !hasEng) {
+      return `${name} / ${eng}`;
+    }
+  }
+  return name;
+}
+
+// PDF Report Generation
+document.getElementById('btnViewReport')?.addEventListener('click', () => {
+  if (!lastReportData) {
+    showToast('No report available. Please calculate a route first.', 'error');
     return;
   }
+  
+  const dualSource = formatDualLanguage(lastReportData.source);
+  const dualDest = formatDualLanguage(lastReportData.destination);
+  
+  const printDiv = document.createElement('div');
+  printDiv.style.padding = '40px';
+  printDiv.style.fontFamily = 'Inter, sans-serif';
+  printDiv.style.color = '#0F172A';
+  printDiv.innerHTML = `
+    <div style="border-bottom: 2px solid #2563EB; padding-bottom: 20px; margin-bottom: 30px; display: flex; align-items: center; justify-content: space-between;">
+      <div>
+        <h1 style="color: #1E293B; margin: 0 0 5px 0; font-size: 26px; font-weight: 800; letter-spacing: -0.5px;">Smart AI Route Analysis</h1>
+        <h2 style="color: #64748B; margin: 0; font-weight: 500; font-size: 14px; text-transform: uppercase; letter-spacing: 1px;">Official Logistics Report</h2>
+      </div>
+      <div style="background: #2563EB; color: white; padding: 10px 20px; border-radius: 6px; font-weight: 700; font-size: 12px; letter-spacing: 1px;">
+        STATUS: VERIFIED
+      </div>
+    </div>
+    
+    <div style="display: flex; justify-content: space-between; margin-bottom: 30px; background: #F8FAFC; border: 1px solid #E2E8F0; padding: 20px; border-radius: 8px;">
+      <div style="width: 48%;">
+        <p style="margin: 0 0 5px 0; color: #64748B; font-size: 12px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">Origin Point</p>
+        <p style="margin: 0; font-weight: 600; font-size: 15px; color: #0F172A;">${dualSource}</p>
+      </div>
+      <div style="width: 48%; text-align: right;">
+        <p style="margin: 0 0 5px 0; color: #64748B; font-size: 12px; text-transform: uppercase; font-weight: 700; letter-spacing: 0.5px;">Destination Point</p>
+        <p style="margin: 0; font-weight: 600; font-size: 15px; color: #0F172A;">${dualDest}</p>
+      </div>
+    </div>
 
+    <div style="display: flex; gap: 20px; margin-bottom: 35px;">
+      <div style="flex: 1; padding: 20px; border: 1px solid #E2E8F0; border-radius: 8px; text-align: center; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
+        <h3 style="margin: 0 0 8px 0; color: #64748B; font-size: 13px; text-transform: uppercase; letter-spacing: 0.5px;">Total Distance</h3>
+        <p style="font-size: 26px; font-weight: 800; margin: 0; color: #2563EB;">${lastReportData.distance} <span style="font-size: 16px; font-weight: 600;">km</span></p>
+      </div>
+      <div style="flex: 1; padding: 20px; border: 1px solid #E2E8F0; border-radius: 8px; text-align: center; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
+        <h3 style="margin: 0 0 8px 0; color: #64748B; font-size: 13px; text-transform: uppercase; letter-spacing: 0.5px;">Estimated Time</h3>
+        <p style="font-size: 26px; font-weight: 800; margin: 0; color: #8B5CF6;">${lastReportData.time} <span style="font-size: 16px; font-weight: 600;">min</span></p>
+      </div>
+      <div style="flex: 1; padding: 20px; border: 1px solid #E2E8F0; border-radius: 8px; text-align: center; box-shadow: 0 1px 3px rgba(0,0,0,0.05);">
+        <h3 style="margin: 0 0 8px 0; color: #64748B; font-size: 13px; text-transform: uppercase; letter-spacing: 0.5px;">Primary Engine</h3>
+        <p style="font-size: 20px; font-weight: 700; margin: 0; color: #10B981; padding-top: 6px;">${lastReportData.algoDisplay}</p>
+      </div>
+    </div>
+
+    <div style="background: #F1F5F9; border-left: 4px solid #3B82F6; padding: 25px; border-radius: 0 8px 8px 0;">
+      <h3 style="margin: 0 0 15px 0; color: #1E293B; font-size: 16px; text-transform: uppercase; letter-spacing: 0.5px;"><i class="fas fa-microchip" style="margin-right: 8px; color: #3B82F6;"></i> System Diagnostics & Reasoning</h3>
+      <div style="margin: 0; line-height: 1.6; color: #334155; font-size: 14px;">${lastReportData.reportText}</div>
+    </div>
+    
+    <div style="margin-top: 50px; text-align: center; color: #94A3B8; font-size: 12px;">
+      Generated by Smart AI Map Analyzer • ${new Date().toLocaleString()}
+    </div>
+  `;
+  
+  const opt = {
+    margin:       [15, 15],
+    filename:     'Route_Analysis_Report.pdf',
+    image:        { type: 'jpeg', quality: 0.98 },
+    html2canvas:  { scale: 2 },
+    jsPDF:        { unit: 'mm', format: 'a4', orientation: 'portrait' }
+  };
+  
+  showToast('Generating PDF Report...', 'info');
+  html2pdf().set(opt).from(printDiv).save().then(() => {
+    showToast('Report downloaded successfully!');
+  }).catch(e => {
+    console.error(e);
+    showToast('Failed to generate PDF', 'error');
+  });
+});
+
+function showReport(text, algo) {
+  const container = document.getElementById('reportSection');
+  if (!container) return;
+  container.classList.remove('hidden');
+  const content = document.getElementById('reportContent');
+  content.innerHTML = `
+    <div class="report-header">
+      <i class="fas fa-microchip"></i> AI Analysis Report
+      <span class="report-badge">${algo.toUpperCase()}</span>
+    </div>
+    <div class="report-text">${text}</div>
+  `;
+}
+
+function hideReport() {
+  const container = document.getElementById('reportSection');
+  if (container) container.classList.add('hidden');
+}
+
+function updateRouteLog(trace, algo) {
+  const container = document.getElementById('routeLog');
+  const section   = document.getElementById('logSection');
+  if (!container || !section) return;
+  if (!trace || !trace.length) {
+    section.classList.add('hidden');
+    container.innerHTML = '<p class="trace-placeholder">Compute a route to see trace…</p>';
+    return;
+  }
   section.classList.remove('hidden');
   container.innerHTML = '';
-  
-  // Show first 7 and last 7 if too long
-  const displayTrace = trace.length > 15 ? [...trace.slice(0, 7), '...', ...trace.slice(-7)] : trace;
-
-  displayTrace.forEach((nodeId, index) => {
-    const entry = document.createElement('div');
-    entry.className = 'log-entry';
-    
+  const display = trace.length > 15 ? [...trace.slice(0, 7), '...', ...trace.slice(-7)] : trace;
+  display.forEach((nodeId, i) => {
+    const el = document.createElement('div');
+    el.className = 'log-entry';
     if (nodeId === '...') {
-      entry.innerHTML = '<div class="log-placeholder" style="padding: 0; width: 100%">... skipped nodes ...</div>';
+      el.innerHTML = '<span style="color:#64748b">… intermediate nodes …</span>';
     } else {
-      const node = renderer.graph.nodes[nodeId];
-      const label = node ? (node.label || nodeId) : nodeId;
-      entry.innerHTML = `
-        <div class="log-entry-icon"><i class="fas fa-location-crosshairs"></i></div>
-        <div class="log-entry-text">${index === 0 ? 'Start:' : (index === displayTrace.length - 1 ? 'End:' : 'Via:')} ${label}</div>
-        <div class="log-entry-val">#${nodeId}</div>
-      `;
+      const label = i === 0 ? 'Start' : i === display.length - 1 ? 'End' : 'Via';
+      el.innerHTML = `<span class="log-entry-val">${label}</span><span class="log-entry-text">#${nodeId}</span>`;
     }
-    container.appendChild(entry);
+    container.appendChild(el);
   });
 }
 
-function updateStats(dist, time, hops, status, statusClass) {
+function updateStats(dist, time, hops, status, cls) {
   document.getElementById('statDistance').textContent = dist;
-  document.getElementById('statTime').textContent = time;
-  document.getElementById('statHops').textContent = hops;
-  const statusEl = document.getElementById('statStatus');
-  statusEl.textContent = status;
-  statusEl.className = `stat-val ${statusClass}`;
+  document.getElementById('statTime').textContent     = time;
+  document.getElementById('statHops').textContent     = hops;
+  const el = document.getElementById('statStatus');
+  el.textContent = status;
+  el.className   = `s-val ${cls}`;
 }
 
-// Map Controls
-document.getElementById('btnZoomIn').addEventListener('click', () => {
-  renderer.zoom *= 1.2;
-  renderer.render();
-});
-document.getElementById('btnZoomOut').addEventListener('click', () => {
-  renderer.zoom /= 1.2;
-  renderer.render();
-});
-document.getElementById('btnFitMap').addEventListener('click', () => {
-  renderer.fitToScreen();
-});
+function updateProfileWidget(data) {
+  if (!data) return;
+  // Dynamic Network Load: Heavy if trip is >60 mins, Moderate >30 mins
+  const loadEl = document.getElementById('profileNetworkLoad');
+  if (loadEl) loadEl.textContent = data.time > 60 ? 'Heavy' : (data.time > 30 ? 'Moderate' : 'Normal');
+  
+  // Dynamic Active Units: Proxy calculation (1 tactical unit per 10km of route)
+  const unitsEl = document.getElementById('profileActiveUnits');
+  if (unitsEl) unitsEl.textContent = Math.max(1, Math.round(data.distance / 10));
+  
+  // Visual Progress Feedback
+  const progressEl = document.getElementById('profileProgressBar');
+  if (progressEl) {
+    progressEl.style.width = '100%';
+    progressEl.style.backgroundColor = '#10B981'; // Success Green
+  }
+}
 
-// Simulation
+// ── Map Controls ──
+document.getElementById('btnZoomIn').addEventListener('click',  () => renderer.map.zoomIn());
+document.getElementById('btnZoomOut').addEventListener('click', () => renderer.map.zoomOut());
+document.getElementById('btnFitMap').addEventListener('click',  () => renderer._fitBoundsToGraph());
+
+// ── Traffic Simulation ──
 document.getElementById('btnSimulateTraffic').addEventListener('click', async () => {
   try {
     const res = await fetch(`${API_BASE}/simulate_traffic`, { method: 'POST' });
-    const graphData = await res.json();
-    renderer.setGraph(graphData);
+    renderer.setGraph(await res.json(), false);
     showToast('Traffic conditions updated');
-    if (renderer.path) document.getElementById('btnFindRoute').click();
-  } catch (err) {
-    showToast('Simulation failed', 'error');
-  }
+    if (renderer.paths && renderer.paths.length > 0) document.getElementById('btnFindRoute').click();
+  } catch { showToast('Simulation failed', 'error'); }
 });
 
 document.getElementById('btnReset').addEventListener('click', async () => {
   try {
     const res = await fetch(`${API_BASE}/reset`, { method: 'POST' });
-    const graphData = await res.json();
-    renderer.setGraph(graphData);
+    renderer.setGraph(await res.json());
     renderer.setPath(null);
     updateStats('--', '--', '--', 'Ready', 'status-ready');
     document.getElementById('sourceNode').value = '';
-    document.getElementById('destNode').value = '';
+    document.getElementById('destNode').value   = '';
     showToast('System reset successfully');
-  } catch (err) {
-    showToast('Reset failed', 'error');
-  }
+  } catch { showToast('Reset failed', 'error'); }
 });
 
-// Start the app
+// ── Chatbot Logic ──
+const chatToggle = document.getElementById('btnChatToggle');
+const chatClose = document.getElementById('btnChatClose');
+const chatWindow = document.getElementById('chatWindow');
+const chatInput = document.getElementById('chatInput');
+const btnChatSend = document.getElementById('btnChatSend');
+const chatBody = document.getElementById('chatBody');
+
+function toggleChat() {
+  chatWindow.classList.toggle('hidden');
+  if (!chatWindow.classList.contains('hidden')) {
+    chatInput.focus();
+  }
+}
+
+chatToggle?.addEventListener('click', toggleChat);
+chatClose?.addEventListener('click', toggleChat);
+
+// Wire up the chat button in the profile widget as well
+const profileChatBtn = document.querySelector('.card-btn-secondary');
+profileChatBtn?.addEventListener('click', toggleChat);
+
+function addChatMessage(text, sender) {
+  const msgDiv = document.createElement('div');
+  msgDiv.className = `chat-message ${sender}`;
+  const contentDiv = document.createElement('div');
+  contentDiv.className = 'msg-content';
+  contentDiv.textContent = text;
+  msgDiv.appendChild(contentDiv);
+  chatBody.appendChild(msgDiv);
+  chatBody.scrollTop = chatBody.scrollHeight;
+}
+let chatMemory = { lastSrc: null, lastDst: null };
+
+function handleChatSend() {
+  const text = chatInput.value.trim();
+  if (!text) return;
+  
+  // User message
+  addChatMessage(text, 'user');
+  chatInput.value = '';
+  
+  // Simulate AI Thinking
+  setTimeout(() => {
+    const lowerText = text.toLowerCase().replace(/[^\w\s\?]/g, '');
+    let response = "I am an AI assistant. Please select an origin and destination on the map, then click 'Analyze Intelligence' to calculate a route.";
+    
+    // Distance/Routing matching
+    const distMatch1 = lowerText.match(/(?:distance between|route from|path from)\s+([a-z\s]+?)\s+(?:and|to)\s+([a-z\s]+?)(?:\?|$)/i);
+    const distMatch2 = lowerText.match(/(?:how far is|distance from)\s+([a-z\s]+?)\s+(?:from|to)\s+([a-z\s]+?)(?:\?|$)/i);
+    const distMatch = distMatch1 || distMatch2;
+    
+    // Memory partial matches
+    const partialTo = lowerText.match(/(?:what about to|and to|distance to|route to|how far to|to)\s+([a-z\s]+?)(?:\?|$)/i);
+    const partialFrom = lowerText.match(/(?:what about from|and from|distance from|route from|how far from|from)\s+([a-z\s]+?)(?:\?|$)/i);
+    const partialGeneric = lowerText.match(/(?:what about|and)\s+([a-z\s]+?)(?:\?|$)/i);
+    
+    let src = null;
+    let dst = null;
+
+    if (distMatch) {
+      src = distMatch[1].trim();
+      dst = distMatch[2].trim();
+    } else if ((partialTo || partialGeneric) && (chatMemory.lastSrc || chatMemory.lastDst)) {
+      const match = partialTo || partialGeneric;
+      src = chatMemory.lastSrc || chatMemory.lastDst; // Default to extending from the same origin
+      dst = match[1].trim();
+    } else if (partialFrom && (chatMemory.lastDst || chatMemory.lastSrc)) {
+      src = partialFrom[1].trim();
+      dst = chatMemory.lastDst || chatMemory.lastSrc;
+    }
+    
+    if (src && dst) {
+      // Cleanup trailing words
+      src = src.replace(/\b(please|tell|me)\b/ig, '').trim();
+      dst = dst.replace(/\b(please|tell|me)\b/ig, '').trim();
+      
+      response = `Calculating route from ${src} to ${dst}...`;
+      
+      fetch(`${API_BASE}/path`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: src, destination: dst, algorithm: 'auto', preferences: {} })
+      }).then(r => {
+         if (!r.ok) throw new Error();
+         return r.json();
+      }).then(data => {
+         const best = data[data.best_algorithm];
+         let r_src = data.resolved_source && isNaN(data.resolved_source) ? data.resolved_source : src;
+         let r_dst = data.resolved_dest && isNaN(data.resolved_dest) ? data.resolved_dest : dst;
+         
+         // Update Memory
+         chatMemory.lastSrc = r_src;
+         chatMemory.lastDst = r_dst;
+         
+         addChatMessage(`The optimal distance between ${r_src} and ${r_dst} is approximately ${best.distance} km. The estimated driving time is ${best.time} minutes. I have plotted this on the map.`, 'bot');
+         
+         // Update UI map and stats
+         renderer.setPath(data);
+         document.getElementById('sourceNode').value = r_src;
+         document.getElementById('destNode').value = r_dst;
+         
+         lastReportData = {
+           source: r_src,
+           destination: r_dst,
+           algoDisplay: `Auto: ${data.best_algorithm.toUpperCase()}`,
+           distance: best.distance,
+           time: best.time,
+           reportText: data.report
+         };
+         
+         updateStats(`${best.distance} km`, `${best.time} min`, best.path.length - 1, 'Auto Selected', 'status-ready');
+         updateRouteLog(best.path, data.best_algorithm);
+         showReport(data.report, data.best_algorithm);
+         updateProfileWidget(best);
+      }).catch(err => {
+         addChatMessage(`I couldn't find a valid route between ${src} and ${dst}. They might not be connected or the names are incorrect.`, 'bot');
+      });
+      
+    } else if (lowerText.includes('blocked')) {
+      const blockedEdges = renderer.graph.edges.filter(e => e.blocked).length;
+      response = `There are currently ${blockedEdges} blocked road segments in the network.`;
+    } else if (lowerText.includes('clear') && (lowerText.includes('block') || lowerText.includes('traffic') || lowerText.includes('map') || lowerText.includes('reset'))) {
+      document.getElementById('btnReset').click();
+      response = "I have cleared all road blocks and traffic congestion from the map.";
+    } else if (lowerText.includes('hello') || lowerText.includes('hi')) {
+      response = "Hello! I am the Karnataka Navigator Tactical AI. How can I assist you with your mission today?";
+    } else if (lowerText.includes('route') || lowerText.includes('path') || lowerText.includes('navigate')) {
+      response = "To find a route, simply ask me: 'what is the distance between Mangalore and Udupi' or 'route from Bangalore to Mysore'.";
+    } else if (lowerText.includes('traffic') || lowerText.includes('simulate')) {
+      document.getElementById('btnSimulateTraffic').click();
+      response = "Traffic simulation injected! You will see live congestion data on the map now.";
+    } else if (lowerText.includes('report') || lowerText.includes('pdf')) {
+      response = "After calculating a route, click the 'View Report' button in the top right profile widget to download a verified PDF logistics report.";
+    } else if (lowerText.includes('thank')) {
+      response = "You're welcome! Command center out.";
+    }
+    
+    addChatMessage(response, 'bot');
+  }, 600);
+}
+
+btnChatSend?.addEventListener('click', handleChatSend);
+chatInput?.addEventListener('keypress', (e) => {
+  if (e.key === 'Enter') handleChatSend();
+});
+
 initApp();

@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from graph_engine import GraphEngine
 import os
 
-app = FastAPI(title="Mangalore AI Navigator API")
+app = FastAPI(title="Karnataka AI Navigator API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -14,6 +14,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Fix favicon 404
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    from fastapi import Response
+    return Response(status_code=204)
 
 engine = GraphEngine()
 
@@ -52,10 +58,15 @@ def block_edge(req: EdgeRequest):
 
 @app.post("/api/path")
 def compute_path(req: PathRequest):
-    result = engine.compute_path(req.source, req.destination, req.algorithm, req.preferences)
+    if req.algorithm == 'auto':
+        result = engine.compare_paths(req.source, req.destination, req.preferences)
+    else:
+        result = engine.compute_path(req.source, req.destination, req.algorithm, req.preferences)
+        
     if not result:
         raise HTTPException(status_code=404, detail="No path found between these locations")
     return result
+
 
 # Serve frontend
 frontend_path = os.path.join(os.path.dirname(__file__), "..", "frontend")
